@@ -1,0 +1,169 @@
+# Visual Bridge: Universal Visual Perception Representations Generating
+
+Official PyTorch implementation of **[Visual Bridge: Universal Visual Perception Representations Generating](https://arxiv.org/abs/2511.07877)** (AAAI 2026).
+
+**Authors:** Yilin Gao<sup>1</sup>, Shuguang Dou<sup>2</sup>, Junzhou Li<sup>3</sup>, Zhiheng Yu<sup>2</sup>, Yin Li<sup>1</sup>, Dongsheng Jiang<sup>2,*</sup>, Shugong Xu<sup>4,*</sup>  
+<sup>1</sup>Shanghai University &nbsp; <sup>2</sup>Huawei Technologies Co., Ltd. &nbsp; <sup>3</sup>University of Science and Technology of China &nbsp; <sup>4</sup>Xi'an Jiaotong-Liverpool University  
+<sub><sup>*</sup>Corresponding authors.</sub>
+
+## Overview
+
+**Visual Bridge** formulates universal visual perception as a conditional flow-matching problem from image patch tokens to heterogeneous task representations. Using a single frozen self-supervised foundation model (**DINOv2-Base**) as the flow anchor and a unified DiT-based velocity field (`UniversalBridgeV4`) conditioned on circular task embeddings and learnable scale embeddings, a single model generates task-specific representations across five core vision tasks:
+
+- **Image Classification** (`DeiT-Base`)
+- **Image-Text Retrieval** (`CLIP-Base`)
+- **Semantic Segmentation** (`Mask2Former-Swin-B`)
+- **Object Detection** (`DETR-ResNet50`)
+- **Monocular Depth Estimation** (`Depth Anything V2`)
+
+## Installation
+
+```bash
+git clone https://github.com/YilinGao-SHU/Visual_Bridge.git Visual-Bridge
+cd Visual-Bridge
+pip install -e ".[dev,benchmark]"
+```
+
+## Environment & Data Preparation
+
+Set the local directories for pretrained backbones/teachers, datasets, and outputs:
+
+```bash
+export VB_PRETRAINED_ROOT=/path/to/pretrained_models
+export VB_DATASETS_ROOT=/path/to/datasets
+export VB_OUT_ROOT=./outputs
+```
+
+- `${VB_PRETRAINED_ROOT}`: `dinov2-base`, `deit-base-patch16-224`, `clip-vit-base-patch16`, `mask2former-swin-base-ade`, `detr-resnet-50`, `depth-anything-v2-base`
+- `${VB_DATASETS_ROOT}`: `imagenet-100-hf`, `coco2017_hf`, `coco_karpathy_hf`, `ade20k`, `depth_gt/{nyuv2,kitti}`, and `nyuv2_hf` (training only)
+
+## Quick Start
+
+### 1. Training
+
+**Bridge Training (Two-Stage, 8 GPUs, 64k Total Steps)**
+
+```bash
+# Stage 1 (32k steps, lr=3e-4)
+bash scripts/train_u4_stage1.sh
+
+# Stage 2 continuation (32k steps, lr=1.5e-4, --hf-cycle)
+STAGE1_CKPT=outputs/u4_stage1/final.pth bash scripts/train_u4_stage2.sh
+```
+
+Copy or link the trained Stage 2 bridge checkpoint to `checkpoints/u4_bridge_final.pth`, and export the shared DiT-B subset (`checkpoints/u4_dit_compat.pth`) used by DeiT, CLIP, and ADE20K:
+
+```bash
+mkdir -p checkpoints
+cp outputs/u4_stage2/final.pth checkpoints/u4_bridge_final.pth
+
+python3 tools/export_u4_dit_compat.py \
+  --src checkpoints/u4_bridge_final.pth \
+  --dst checkpoints/u4_dit_compat.pth
+```
+
+**Downstream Head Fine-Tuning (Frozen Bridge)**
+
+```bash
+# Classification head FT (DeiT-Base)
+python3 tools/eval_universal_head_ft_suite.py \
+  --task deit --ckpt checkpoints/u4_dit_compat.pth \
+  --save-head checkpoints/u4_head_deit.pth \
+  --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+
+# Retrieval projection head FT (CLIP-Base, Karpathy test split)
+python3 tools/eval_universal_head_ft_suite.py \
+  --task clip --ckpt checkpoints/u4_dit_compat.pth \
+  --retrieval-split karpathy_test --save-head checkpoints/u4_head_clip.pth \
+  --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+
+# Semantic segmentation head FT (Mask2Former-Swin-B)
+torchrun --standalone --nproc_per_node=8 tools/eval_universal_head_ft_suite.py \
+  --task ade20k --ckpt checkpoints/u4_dit_compat.pth \
+  --save-head checkpoints/u4_head_ade20k.pth \
+  --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+
+# Object detection adapter head FT (DETR-ResNet50)
+torchrun --standalone --nproc_per_node=8 tools/run_u4_detr_ft.py \
+  --bridge-type u4_pure --ckpt checkpoints/u4_bridge_final.pth \
+  --ft-epochs 16 --ft-n-steps 10 --save-head checkpoints/u4_head_detr.pth \
+  --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+
+# Monocular depth DPT head FT (Depth Anything V2)
+torchrun --standalone --nproc_per_node=8 tools/run_depth_f3_ft.py \
+  --bridge-type u4_pure --ckpt checkpoints/u4_bridge_final.pth \
+  --epochs 16 --n-steps 10 --save-head checkpoints/u4_head_depth_f3.pth \
+  --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+```
+
+### 2. Evaluation
+
+Once your trained bridge and head checkpoints are placed in `checkpoints/` (or a custom `CKPT_DIR`), evaluate all five tasks with `--eval-only`:
+
+```bash
+bash scripts/eval_u4_all5.sh
+```
+
+Or run an individual task directly:
+
+```bash
+# Classification (DeiT-Base)
+python3 tools/eval_universal_head_ft_suite.py \
+  --task deit --ckpt checkpoints/u4_dit_compat.pth --head-ckpt checkpoints/u4_head_deit.pth \
+  --eval-only --num-steps 1 --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+
+# Retrieval (CLIP-Base, Karpathy test split)
+python3 tools/eval_universal_head_ft_suite.py \
+  --task clip --ckpt checkpoints/u4_dit_compat.pth --head-ckpt checkpoints/u4_head_clip.pth \
+  --eval-only --retrieval-split karpathy_test --num-steps 2 \
+  --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+
+# Semantic Segmentation (Mask2Former-Swin-B)
+python3 tools/eval_universal_head_ft_suite.py \
+  --task ade20k --ckpt checkpoints/u4_dit_compat.pth --head-ckpt checkpoints/u4_head_ade20k.pth \
+  --eval-only --num-steps 10 --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+
+# Object Detection (DETR-ResNet50)
+python3 tools/run_u4_detr_ft.py \
+  --bridge-type u4_pure --ckpt checkpoints/u4_bridge_final.pth --head-ckpt checkpoints/u4_head_detr.pth \
+  --eval-only --ft-n-steps 10 --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+
+# Monocular Depth (Depth Anything V2)
+python3 tools/run_depth_f3_ft.py \
+  --bridge-type u4_pure --ckpt checkpoints/u4_bridge_final.pth --head-ckpt checkpoints/u4_head_depth_f3.pth \
+  --eval-only --n-steps 10 --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
+```
+
+### 3. Single-Image Depth Inference
+
+Run standalone relative depth prediction on an RGB image using your trained bridge and depth head (zero teacher vision encoder at inference):
+
+```bash
+bash scripts/infer_depth_v4.sh /path/to/image.jpg "${VB_OUT_ROOT}/infer_depth"
+```
+
+### 4. Tests
+
+```bash
+PYTHONPATH=src python3 -m pytest -q tests
+```
+
+## Citation
+
+If you find this work useful for your research, please cite our paper:
+
+```bibtex
+@inproceedings{gao2026visualbridge,
+  title     = {Visual Bridge: Universal Visual Perception Representations Generating},
+  author    = {Gao, Yilin and Dou, Shuguang and Li, Junzhou and Yu, Zhiheng and Li, Yin and Jiang, Dongsheng and Xu, Shugong},
+  booktitle = {Proceedings of the AAAI Conference on Artificial Intelligence (AAAI)},
+  year      = {2026},
+  eprint    = {2511.07877},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV}
+}
+```
+
+## License
+
+This project is released under the [MIT License](LICENSE).
