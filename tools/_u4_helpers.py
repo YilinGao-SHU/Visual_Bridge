@@ -390,6 +390,84 @@ class UnlabeledDepthMixDS(Dataset):
         return F.interpolate(x.unsqueeze(0), size=(H, W), mode="bilinear", align_corners=False).squeeze(0)
 
 
+class AugmentedCOCODetFTDS(Dataset):
+    """COCO detection FT dataset with random scale-crop (preserving >=40% box area), flip, and color jitter."""
+
+    def __init__(self, coco_dir: str, idx_to_coco_id: list[int], exclude_ids: set[int], max_shards: int = 40, dino_size: int = 784):
+        import random as _random
+        from torchvision import transforms as _T
+        self._random = _random
+        self.idx_to_coco_id = idx_to_coco_id
+        self.dino_size = dino_size
+        self.jitter = _T.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05)
+        self.rows = []
+        for fp in sorted(glob.glob(f"{coco_dir}/data/train-*.parquet"))[:max_shards]:
+            t = pq.read_table(fp, columns=["image_id", "image", "width", "height", "objects"])
+            for r in t.to_pylist():
+                if int(r["image_id"]) in exclude_ids:
+                    continue
+                self.rows.append(r)
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, idx):
+        rng = self._random
+        r = self.rows[idx]
+        raw = r["image"]["bytes"] if isinstance(r["image"], dict) else r["image"]
+        im = Image.open(io.BytesIO(raw)).convert("RGB")
+        W0, H0 = float(im.width), float(im.height)
+        objs = r["objects"]
+        boxes_xyxy, cats = [], []
+        for ci, bx in zip(objs["category"], objs["bbox"]):
+            x1, y1, x2, y2 = [float(v) for v in bx]
+            if (x2 - x1) > 1.0 and (y2 - y1) > 1.0:
+                boxes_xyxy.append([x1, y1, x2, y2])
+                cats.append(self.idx_to_coco_id[int(ci)])
+
+        if rng.random() < 0.70 and W0 > 64 and H0 > 64:
+            scale = rng.uniform(0.60, 1.00)
+            cw = max(32.0, W0 * scale)
+            ch = max(32.0, H0 * scale)
+            ox = rng.uniform(0.0, max(0.0, W0 - cw))
+            oy = rng.uniform(0.0, max(0.0, H0 - ch))
+            new_boxes, new_cats = [], []
+            for (x1, y1, x2, y2), c in zip(boxes_xyxy, cats):
+                orig_area = max(1.0, (x2 - x1) * (y2 - y1))
+                nx1 = max(0.0, min(cw, x1 - ox))
+                ny1 = max(0.0, min(ch, y1 - oy))
+                nx2 = max(0.0, min(cw, x2 - ox))
+                ny2 = max(0.0, min(ch, y2 - oy))
+                nw, nh = nx2 - nx1, ny2 - ny1
+                if nw > 2.0 and nh > 2.0 and (nw * nh) / orig_area >= 0.40:
+                    new_boxes.append([nx1, ny1, nx2, ny2])
+                    new_cats.append(c)
+            if len(new_boxes) > 0 or len(boxes_xyxy) == 0:
+                im = im.crop((int(ox), int(oy), int(ox + cw), int(oy + ch)))
+                W0, H0 = float(im.width), float(im.height)
+                boxes_xyxy, cats = new_boxes, new_cats
+
+        if rng.random() < 0.5:
+            im = im.transpose(Image.FLIP_LEFT_RIGHT)
+            boxes_xyxy = [[W0 - x2, y1, W0 - x1, y2] for (x1, y1, x2, y2) in boxes_xyxy]
+
+        if rng.random() < 0.5:
+            im = self.jitter(im)
+
+        x_dino = torch.from_numpy(np.array(im.resize((self.dino_size, self.dino_size), Image.BILINEAR))).permute(2, 0, 1).float().div_(255.0)
+        box_l = []
+        for x1, y1, x2, y2 in boxes_xyxy:
+            bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+            cx = max(0.0, min(1.0, (x1 + 0.5 * bw) / max(W0, 1.0)))
+            cy = max(0.0, min(1.0, (y1 + 0.5 * bh) / max(H0, 1.0)))
+            box_l.append([cx, cy, max(1e-4, min(1.0, bw / max(W0, 1.0))), max(1e-4, min(1.0, bh / max(H0, 1.0)))])
+
+        return x_dino, {
+            "class_labels": torch.tensor(cats, dtype=torch.long),
+            "boxes": torch.tensor(box_l, dtype=torch.float32).reshape(-1, 4),
+        }
+
+
 class COCODetFTDS(Dataset):
     def __init__(self, coco_dir: str, idx_to_coco_id: list[int], exclude_ids: set[int], max_shards: int = 40, dino_size: int = 700):
         self.idx_to_coco_id = idx_to_coco_id
@@ -700,3 +778,96 @@ def eval_universal_ade20k(anchor, m2f, bridge, m2f_q, r0_stds, r1_stds, val_load
 # Re-exports for training/eval convenience
 
 from visual_bridge.data.imagenet100_map import build_in100_to_in1k_map  # noqa: F401
+
+
+def load_parquet_image_bytes_with_ids(
+    directory: str,
+    pattern: str,
+    max_items: int = 0,
+    exclude_image_ids: set[int] | None = None,
+) -> tuple[list[bytes], list[int]]:
+    """Load (image_bytes, image_id) pairs from COCO-format parquet shards with optional ID exclusion."""
+    out_bytes: list[bytes] = []
+    out_ids: list[int] = []
+    for fp in sorted(glob.glob(f"{directory}/data/{pattern}")):
+        t = pq.read_table(fp, columns=["image_id", "image"])
+        for cid, item in zip(t["image_id"].to_pylist(), t["image"].to_pylist()):
+            iid = int(cid)
+            if exclude_image_ids and iid in exclude_image_ids:
+                continue
+            out_bytes.append(item["bytes"] if isinstance(item, dict) else item)
+            out_ids.append(iid)
+            if max_items > 0 and len(out_bytes) >= max_items:
+                return out_bytes, out_ids
+    return out_bytes, out_ids
+
+
+def load_karpathy_train_captions(
+    karpathy_dir: str,
+    allowed_splits: tuple[str, ...] = ("train", "restval"),
+    exclude_ids: set[int] | None = None,
+) -> dict[int, list[str]]:
+    """Strictly load COCO Karpathy training captions, refusing any overlap with excluded test IDs."""
+    if not karpathy_dir or not os.path.isdir(karpathy_dir):
+        raise RuntimeError(f"Karpathy annotation directory does not exist: {karpathy_dir!r}")
+    files = sorted(glob.glob(f"{karpathy_dir}/**/coco.parquet", recursive=True)) or sorted(
+        glob.glob(f"{karpathy_dir}/**/*.parquet", recursive=True)
+    )
+    if not files:
+        raise RuntimeError(f"No Karpathy parquet files found under {karpathy_dir!r}")
+    allowed = {s.strip().lower() for s in allowed_splits}
+    cap_map: dict[int, list[str]] = {}
+    for fp in files:
+        tbl = pq.read_table(fp, columns=["cocoid", "split", "sentences"])
+        for cid, sp, sents in zip(
+            tbl["cocoid"].to_pylist(), tbl["split"].to_pylist(), tbl["sentences"].to_pylist()
+        ):
+            if str(sp).strip().lower() not in allowed:
+                continue
+            iid = int(cid)
+            if exclude_ids and iid in exclude_ids:
+                raise RuntimeError(
+                    f"Karpathy hygiene violation: image_id={iid} is in both allowed_splits={allowed_splits} and exclude_ids!"
+                )
+            clean_sents = [str(s).strip() for s in (sents or []) if str(s).strip()]
+            if clean_sents:
+                cap_map[iid] = clean_sents
+    if not cap_map:
+        raise RuntimeError(f"Loaded 0 captions for allowed_splits={allowed_splits} under {karpathy_dir!r}")
+    return cap_map
+
+
+class KarpathyCaptionByteDataset(Dataset):
+    """Strictly leak-free COCO image-caption dataset for CLIP cross-modal distillation."""
+
+    def __init__(
+        self,
+        img_bytes: list[bytes],
+        img_ids: list[int],
+        cap_map: dict[int, list[str]],
+        out_size: int = 224,
+        rrc_scale: tuple[float, float] = (0.82, 1.0),
+    ) -> None:
+        import random as _random
+        self._random = _random
+        self.items: list[tuple[bytes, list[str]]] = []
+        for b, iid in zip(img_bytes, img_ids):
+            caps = cap_map.get(int(iid))
+            if caps:
+                self.items.append((b, caps))
+        if not self.items:
+            raise RuntimeError("KarpathyCaptionByteDataset matched 0 images against cap_map!")
+        self.tf = transforms.Compose([
+            transforms.RandomResizedCrop(out_size, scale=rrc_scale, ratio=(0.8, 1.25)),
+            transforms.RandomHorizontalFlip(),
+            transforms.ToTensor(),
+        ])
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, str]:
+        raw, caps = self.items[idx]
+        im = self.tf(Image.open(io.BytesIO(raw)).convert("RGB"))
+        cap = caps[self._random.randrange(len(caps))]
+        return im, cap

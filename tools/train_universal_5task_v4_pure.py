@@ -53,49 +53,54 @@ def compute_frozen_d2_r0(hs4: tuple[torch.Tensor, ...], dino_hw: int = 50, detr_
     return F.interpolate(tok.transpose(1, 2).reshape(B, 768, dino_hw, dino_hw), size=(detr_hw, detr_hw), mode="bilinear", align_corners=False).flatten(2).transpose(1, 2)
 
 
-class SpatialPyramidConditioner(nn.Module):
-    def __init__(self, dino_hw: int = 50, detr_hw: int = 25, dim: int = 768):
+class MultiScaleDownsample2x(nn.Module):
+    """Resolution-agnostic lossless 2x multi-scale patch downsampler (PixelUnshuffle(2)) with zero-init residual."""
+    def __init__(self, dim: int = 768):
         super().__init__()
-        self.dino_hw = dino_hw
-        self.detr_hw = detr_hw
-        self.use_unshuffle = (dino_hw == 2 * detr_hw)
-        self.pre_projs = nn.ModuleList([nn.Conv2d(dim, 192 if self.use_unshuffle else 256, kernel_size=1) for _ in range(4)])
-        self.unshuffle = nn.PixelUnshuffle(2) if self.use_unshuffle else None
-        in_ch = (4 * 192 * 4) if self.use_unshuffle else (4 * 256)
-        self.fuse1 = nn.Conv2d(in_ch, dim, kernel_size=1)
+        self.pre_projs = nn.ModuleList([nn.Conv2d(dim, 192, kernel_size=1) for _ in range(4)])
+        self.unshuffle = nn.PixelUnshuffle(2)
+        self.fuse1 = nn.Conv2d(4 * 192 * 4, dim, kernel_size=1)
         self.dw = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
         self.gn = nn.GroupNorm(32, dim)
         self.fuse2 = nn.Conv2d(dim, dim, kernel_size=1)
         nn.init.zeros_(self.fuse2.weight); nn.init.zeros_(self.fuse2.bias)
 
-    def forward(self, hs4: tuple[torch.Tensor, ...]) -> torch.Tensor:
-        B = hs4[0].shape[0]
-        H0 = W0 = self.dino_hw
-        Ht = Wt = self.detr_hw
+    def forward(self, hs4: tuple[torch.Tensor, ...], src_hw: int | None = None) -> torch.Tensor:
+        B, T_all, D = hs4[0].shape
+        H0 = int(src_hw) if src_hw is not None else int(round(math.sqrt(T_all - 1)))
+        assert H0 * H0 == (T_all - 1) and (H0 % 2 == 0), f"Expected even square token grid, got T={T_all-1}"
         maps = []
         for k in range(4):
-            tok = F.layer_norm(hs4[k][:, 1:, :].float(), (768,))
-            p = self.pre_projs[k](tok.transpose(1, 2).reshape(B, 768, H0, W0))
-            maps.append(self.unshuffle(p) if self.use_unshuffle else F.interpolate(p, size=(Ht, Wt), mode="bilinear", align_corners=False))
+            tok = F.layer_norm(hs4[k][:, 1:, :].float(), (D,))
+            p = self.pre_projs[k](tok.transpose(1, 2).reshape(B, D, H0, H0))
+            maps.append(self.unshuffle(p))
         return self.fuse2(F.gelu(self.gn(self.dw(F.gelu(self.fuse1(torch.cat(maps, dim=1))))))).flatten(2).transpose(1, 2)
 
 
 class UniversalBridgeV4(nn.Module):
-    """Single Unified DiT-B + Zero-Init High-Freq Spatial Conditioners & 2D ConvDetail (100% Frozen-r0 CFM!)."""
-    def __init__(self, detr_dino_hw: int = 50, detr_hw: int = 25):
+    """Single Unified DiT-B + shared zero-init 2D ConvDetail (and optional lossless 2x MultiScaleDownsample2x)."""
+    def __init__(self, detr_dino_hw: int = 50, detr_hw: int = 25, use_multiscale_unshuffle: bool = False):
         super().__init__()
+        self.use_multiscale_unshuffle = bool(use_multiscale_unshuffle)
         self.dit = DiTBridge(
             in_dim=768, out_dim=768, arch="dit_b",
             num_tasks=11, max_scales=7, max_tokens=1500,
             task_emb_mode="paper_eq5", scale_conditioning="concat_in_proj",
         )
-        # Pure D9+G4 architecture: Universal DiT-B + shared zero-init 2D ConvDetail (~134.5M total, ZERO shortcut!)
+        if self.use_multiscale_unshuffle:
+            self.ms_down2x = MultiScaleDownsample2x(dim=768)
+        # Pure D9+G4 architecture: Universal DiT-B + shared zero-init 2D ConvDetail (~133.8M pure; +3.5M if ms_down2x)
         self.dw1 = nn.Conv2d(768, 768, kernel_size=3, padding=1, groups=768)
         self.gn1 = nn.GroupNorm(32, 768)
         self.pw1 = nn.Conv2d(768, 768, kernel_size=1)
         self.dw2 = nn.Conv2d(768, 768, kernel_size=3, padding=1, groups=768)
         self.pw2 = nn.Conv2d(768, 768, kernel_size=1)
         nn.init.zeros_(self.pw2.weight); nn.init.zeros_(self.pw2.bias)
+
+    def compute_ms2x_cond(self, hs4: tuple[torch.Tensor, ...] | None) -> torch.Tensor | None:
+        if not self.use_multiscale_unshuffle or hs4 is None:
+            return None
+        return self.ms_down2x(hs4)
 
     def forward_vel(self, rk: torch.Tensor, t: torch.Tensor, tids: torch.Tensor, sids: torch.Tensor, grid_hw=None, cond=None) -> torch.Tensor:
         rk_in = (rk + cond.to(rk.dtype)) if cond is not None else rk
@@ -113,11 +118,12 @@ class UniversalBridgeV4(nn.Module):
         return out
 
     def forward(self, rk=None, t=None, tids=None, sids=None, grid_hw=None, mode="std",
-                detr_hs4=None, depth_hs4=None, depth_rks=None, depth_sc_id=2):
+                detr_hs4=None, depth_hs4=None, depth_rks=None, depth_sc_id=2,
+                ade_rks=None, ade_sc_ids=None):
         if mode == "std":
             return self.forward_vel(rk, t, tids, sids, grid_hw=grid_hw)
         elif mode == "detr_vel":
-            c_hf = None
+            c_hf = self.compute_ms2x_cond(detr_hs4)
             return self.forward_vel(rk, t, tids, sids, grid_hw=grid_hw, cond=c_hf)
         elif mode == "depth_vel4":
             cat_ln = torch.cat([F.layer_norm(h.float(), (768,)) for h in depth_hs4], dim=-1)
@@ -128,6 +134,14 @@ class UniversalBridgeV4(nn.Module):
                 c_k = None
                 t_vec = torch.full((bsz,), 3 + k, dtype=torch.long, device=t.device)
                 vs.append(self.forward_vel(depth_rks[k], t, t_vec, s_vec, grid_hw=grid_hw, cond=c_k))
+            return vs
+        elif mode == "ade_vel4":
+            bsz = ade_rks[0].shape[0]
+            vs = []
+            for k in range(4):
+                t_vec = torch.full((bsz,), 7 + k, dtype=torch.long, device=t.device)
+                s_vec = torch.full((bsz,), int(ade_sc_ids[k]), dtype=torch.long, device=t.device)
+                vs.append(self.forward_vel(ade_rks[k], t, t_vec, s_vec, grid_hw=None))
             return vs
         raise ValueError(mode)
 
@@ -156,7 +170,7 @@ def eval_v4_detr_enc3(dinov2_raw, detr, bridge_v4: UniversalBridgeV4, detr_q, r0
             hs_all = dinov2_raw(pixel_values=x_dino, output_hidden_states=True).hidden_states
             hs4 = tuple(hs_all[li] for li in DINO_4STAGE)
             r0_n = compute_frozen_d2_r0(hs4, dino_size // 14, H) * (r1_s / max(r0_s, 1e-6))
-            c_hf = None
+            c_hf = bridge_v4.compute_ms2x_cond(hs4)
             tids = torch.full((bsz,), task_id, dtype=torch.long, device=device)
             sids = torch.full((bsz,), scale_id, dtype=torch.long, device=device)
             for n in steps_list:
@@ -247,6 +261,19 @@ def main() -> None:
     p.add_argument("--val-selection-only", action="store_true")
     p.add_argument("--resume-ckpt", type=str, default="")
     p.add_argument("--hf-cycle", action="store_true", help="40% DETR + 30% Depth + 10% DeiT + 10% CLIP + 10% ADE20K")
+    p.add_argument("--detr-size", type=int, default=800, help="DETR input resolution (e.g. 800, 896, 1024)")
+    p.add_argument("--detr-dino-size", type=int, default=700, help="DINOv2 input resolution for DETR branch (e.g. 700, 784, 896)")
+    p.add_argument("--use-multiscale-unshuffle", action="store_true", help="Enable resolution-agnostic PixelUnshuffle(2) multi-scale downsampler")
+    p.add_argument("--detr-clean-ot-cfm", action="store_true", help="Use clean straight-line OT-CFM (noise=0, uniform t) on DETR branch")
+    p.add_argument("--w-detr-vel", type=float, default=0.0, help="Explicit velocity MSE weight on DETR branch (e.g. 0.5)")
+    p.add_argument("--w-detr-decoder-kd", type=float, default=0.0, help="Frozen DETR decoder foreground-weighted output KD weight (e.g. 0.25)")
+    p.add_argument("--all-clean-ot-cfm", action="store_true", help="Use clean straight-line OT-CFM (noise=0, uniform t) + velocity MSE across all 5 tasks")
+    p.add_argument("--balanced-all5-cycle", action="store_true", help="10% DeiT + 20% CLIP + 20% DETR + 20% Depth + 30% ADE20K")
+    p.add_argument("--clip-karpathy-kd", action="store_true", help="Use strictly leak-free Karpathy train+restval captions for CLIP cross-modal KD/InfoNCE")
+    p.add_argument("--w-clip-kd", type=float, default=0.0, help="Cross-GPU Frozen CLIP I2T+T2I teacher logit KL weight (e.g. 1.0)")
+    p.add_argument("--w-clip-infonce", type=float, default=0.0, help="Cross-GPU symmetric InfoNCE weight on Karpathy train+restval captions (e.g. 0.35)")
+    p.add_argument("--w-m2f-decoder-kd", type=float, default=0.0, help="Frozen Mask2Former transformer-decoder query + semantic logit KD weight (e.g. 0.4)")
+    p.add_argument("--w-m2f-gt-ce", type=float, default=0.0, help="Gentle ADE20K train GT semantic CE through frozen M2F decoder (e.g. 0.15)")
     args = p.parse_args()
 
     rank, world_size, local_rank = setup_ddp()
@@ -275,30 +302,65 @@ def main() -> None:
     if world_size > 1:
         dist.broadcast(detr_q, src=0); dist.broadcast(m2f_q, src=0)
 
-    dummy_mask = torch.ones((1, 25, 25), dtype=torch.bool, device=device)
-    dummy_feat = torch.zeros((1, 1, 25, 25), dtype=torch.float32, device=device)
-    detr_fixed_pos = detr.model.backbone.position_embedding(dummy_feat, dummy_mask).flatten(2).transpose(1, 2)
+    detr_sz = int(args.detr_size)
+    detr_dino_sz = int(args.detr_dino_size)
+    detr_hw = detr_sz // 32
+    detr_dino_hw = detr_dino_sz // 14
+    assert detr_sz % 32 == 0 and detr_dino_sz % 14 == 0, f"Invalid DETR/DINO sizes: {detr_sz}, {detr_dino_sz}"
+    if args.use_multiscale_unshuffle:
+        assert detr_dino_hw == 2 * detr_hw, f"PixelUnshuffle(2) requires detr_dino_hw==2*detr_hw, got {detr_dino_hw} vs {detr_hw}"
 
-    bridge = UniversalBridgeV4(detr_dino_hw=50, detr_hw=25).to(device)
+    dummy_mask = torch.ones((1, detr_hw, detr_hw), dtype=torch.bool, device=device)
+    dummy_feat = torch.zeros((1, 1, detr_hw, detr_hw), dtype=torch.float32, device=device)
+    detr_fixed_pos = detr.model.backbone.position_embedding(dummy_feat, dummy_mask).flatten(2).transpose(1, 2)
+    detr_fixed_mask = torch.ones((1, detr_hw * detr_hw), dtype=torch.long, device=device)
+
+    bridge = UniversalBridgeV4(
+        detr_dino_hw=detr_dino_hw,
+        detr_hw=detr_hw,
+        use_multiscale_unshuffle=args.use_multiscale_unshuffle,
+    ).to(device)
+    resumed_detr_size = detr_sz
     if args.resume_ckpt:
         rck = torch.load(args.resume_ckpt, map_location="cpu", weights_only=False)
-        bridge.load_state_dict(rck["bridge_v4_state_dict"], strict=True)
+        resumed_detr_size = int(rck.get("config", {}).get("detr_img_size", 800))
+        resumed_ms = bool(rck.get("config", {}).get("use_multiscale_unshuffle", False))
+        if args.use_multiscale_unshuffle and not resumed_ms:
+            inc = bridge.load_state_dict(rck["bridge_v4_state_dict"], strict=False)
+            assert not inc.unexpected_keys, f"Unexpected keys on resume: {inc.unexpected_keys}"
+            assert all(k.startswith("ms_down2x.") for k in inc.missing_keys), f"Unexpected missing keys: {inc.missing_keys}"
+        else:
+            bridge.load_state_dict(rck["bridge_v4_state_dict"], strict=True)
         detr_q.copy_(rck["detr_q"].to(device))
         m2f_q.copy_(rck["m2f_q"].to(device))
         if rank == 0:
-            print(f"[V4-PURE RESUME] Loaded weights + orthogonal projections from {args.resume_ckpt} (step={rck.get('step')})", flush=True)
+            print(
+                f"[V4-PURE RESUME] Loaded weights + orthogonal projections from {args.resume_ckpt} "
+                f"(step={rck.get('step')}, detr {resumed_detr_size}->{detr_sz}, ms2x={args.use_multiscale_unshuffle})",
+                flush=True,
+            )
     ema_bridge = copy.deepcopy(bridge).eval()
     for prm in ema_bridge.parameters(): prm.requires_grad = False
 
     in100_bytes = H.load_parquet_image_bytes(f"{ds}/imagenet-100-hf", "train-*.parquet")
     excluded_ktest_ids = H.load_karpathy_split_ids(f"{ds}/coco_karpathy_hf", "test", expected_count=5000) if args.exclude_karpathy_test else set()
-    coco_bytes = H.load_parquet_image_bytes(f"{ds}/coco2017_hf", "train-*.parquet", exclude_image_ids=excluded_ktest_ids or None)
+    coco_bytes, coco_ids = H.load_parquet_image_bytes_with_ids(f"{ds}/coco2017_hf", "train-*.parquet", exclude_image_ids=excluded_ktest_ids or None)
     if rank == 0 and args.exclude_karpathy_test:
         print(f"[V4 HYGIENE] Excluded {len(excluded_ktest_ids)} official Karpathy test IDs -> {len(coco_bytes)} clean COCO train imgs!", flush=True)
 
     ds_deit = H.ByteImageDataset(in100_bytes, out_size=224, rrc_scale=(0.5, 1.0))
-    ds_clip = H.ByteImageDataset(coco_bytes + in100_bytes[:25000], out_size=224, rrc_scale=(0.7, 1.0))
-    ds_detr = H.ByteImageDataset(coco_bytes, out_size=800, rrc_scale=(0.75, 1.0))
+    if args.clip_karpathy_kd:
+        k_train_caps = H.load_karpathy_train_captions(
+            f"{ds}/coco_karpathy_hf",
+            allowed_splits=("train", "restval"),
+            exclude_ids=excluded_ktest_ids or None,
+        )
+        ds_clip = H.KarpathyCaptionByteDataset(coco_bytes, coco_ids, k_train_caps, out_size=224, rrc_scale=(0.82, 1.0))
+        if rank == 0:
+            print(f"[V4 CLIP-KD] Loaded {len(ds_clip)} strictly leak-free Karpathy train+restval image-caption pairs (0 test overlap)!", flush=True)
+    else:
+        ds_clip = H.ByteImageDataset(coco_bytes + in100_bytes[:25000], out_size=224, rrc_scale=(0.7, 1.0))
+    ds_detr = H.ByteImageDataset(coco_bytes, out_size=detr_sz, rrc_scale=(0.75, 1.0))
     ds_depth = H.MixedDepthImageDataset(coco_bytes + in100_bytes[:40000], f"{ds}/nyuv2_hf", nyu_repeat=12)
     if args.val_selection_only and len(ds_depth.nyu_imgs) > 160:
         ds_depth.nyu_imgs = ds_depth.nyu_imgs[:-80]
@@ -327,15 +389,23 @@ def main() -> None:
             c, pt = anchor(x_n)
             return [(0, 0, torch.cat([c, multi_scale_sample(pt, (14, 14))], dim=1).float(), deit.forward_features(x_n).float())]
         elif fam == 1:
-            c, pt = anchor((batch - im_m) / im_s)
-            return [(1, 0, torch.cat([c, multi_scale_sample(pt, (14, 14))], dim=1).float(), clip_m.vision_model(pixel_values=(batch - cl_m) / cl_s).last_hidden_state.float())]
+            imgs, caps = (batch[0], list(batch[1])) if isinstance(batch, (list, tuple)) else (batch, None)
+            c, pt = anchor((imgs - im_m) / im_s)
+            r0_cl = torch.cat([c, multi_scale_sample(pt, (14, 14))], dim=1).float()
+            r1_cl = clip_m.vision_model(pixel_values=(imgs - cl_m) / cl_s).last_hidden_state.float()
+            p_gt = F.normalize(clip_m.visual_projection(clip_m.vision_model.post_layernorm(r1_cl[:, 0].to(torch.bfloat16))).float(), dim=-1)
+            txt_e = None
+            if caps is not None:
+                tok = tokenizer(caps, padding=True, truncation=True, max_length=77, return_tensors="pt").to(device)
+                txt_e = F.normalize(clip_m.get_text_features(**tok).float(), dim=-1)
+            return {"r0": r0_cl, "r1": r1_cl, "p_gt": p_gt, "txt_e": txt_e}
         elif fam == 2:
             bsz = batch.shape[0]
-            x700 = F.interpolate(batch, size=(700, 700), mode="bilinear", align_corners=False)
-            hs_all = dinov2_raw(pixel_values=(x700 - im_m) / im_s, output_hidden_states=True).hidden_states
+            x_dino = F.interpolate(batch, size=(detr_dino_sz, detr_dino_sz), mode="bilinear", align_corners=False)
+            hs_all = dinov2_raw(pixel_values=(x_dino - im_m) / im_s, output_hidden_states=True).hidden_states
             hs4 = tuple(hs_all[li] for li in DINO_4STAGE)
-            r0_d2 = compute_frozen_d2_r0(hs4, 50, 25)
-            pm = torch.ones((bsz, 800, 800), dtype=torch.long, device=device)
+            r0_d2 = compute_frozen_d2_r0(hs4, detr_dino_hw, detr_hw)
+            pm = torch.ones((bsz, detr_sz, detr_sz), dtype=torch.long, device=device)
             feats, _ = detr.model.backbone((batch - im_m) / im_s, pm)
             h = detr.model.input_projection(feats[-1][0]).flatten(2).transpose(1, 2)
             f_pos = detr_fixed_pos.expand(bsz, -1, -1).to(h.dtype)
@@ -345,7 +415,23 @@ def main() -> None:
             h6 = h
             for li in range(3, 6):
                 h6 = detr.model.encoder.layers[li](h6, attention_mask=None, object_queries=f_pos)[0]
-            return {"hs4": hs4, "r0": r0_d2, "enc3": enc3, "r1_proj": enc3 @ detr_q.T, "enc6": h6.float()}
+            out_d = {"hs4": hs4, "r0": r0_d2, "enc3": enc3, "r1_proj": enc3 @ detr_q.T, "enc6": h6.float()}
+            if args.w_detr_decoder_kd > 0.0:
+                f_msk = detr_fixed_mask.expand(bsz, -1)
+                q_pos = detr.model.query_position_embeddings.weight.unsqueeze(0).expand(bsz, -1, -1).to(h6.dtype)
+                dt_h = detr.model.decoder(
+                    inputs_embeds=torch.zeros_like(q_pos),
+                    encoder_hidden_states=h6,
+                    encoder_attention_mask=f_msk,
+                    object_queries=f_pos,
+                    query_position_embeddings=q_pos,
+                ).last_hidden_state
+                log_tgt = detr.class_labels_classifier(dt_h).float()
+                box_tgt = detr.bbox_predictor(dt_h).sigmoid().float()
+                prob_t = log_tgt.softmax(dim=-1)
+                fg_w = (1.0 - prob_t[..., -1]).clamp(0.05, 1.0)
+                out_d.update({"dec_tgt": dt_h.float(), "log_tgt": log_tgt, "box_tgt": box_tgt, "fg_w": fg_w})
+            return out_d
         elif fam == 3:
             sc_id, hw = DEPTH_SCALES_V4[(step_idx // 5) % len(DEPTH_SCALES_V4)]
             ph, pw = hw[0] // 14, hw[1] // 14
@@ -358,6 +444,7 @@ def main() -> None:
             return {"sc_id": sc_id, "hw": (ph, pw), "hs4": hs_raw_4, "t_fms": t_fms, "t_depth": t_depth}
         else:
             x512 = batch[0]
+            lbl512 = batch[1]
             x_n = (x512 - im_m) / im_s
             x504 = F.interpolate(x512, size=(504, 504), mode="bilinear", align_corners=False)
             _, pt = anchor((x504 - im_m) / im_s)
@@ -366,14 +453,26 @@ def main() -> None:
             bo = m2f.model.pixel_level_module.encoder(x_n)
             dec = m2f.model.pixel_level_module.decoder(bo.feature_maps)
             raw_maps = list(dec.multi_scale_features) + [dec.mask_features]
-            out = []
+            r0s, r1s, t256s = [], [], []
             for k, f in enumerate(raw_maps):
                 gh, gw = M2F_GRIDS[k]
                 r0 = r0_16 if gh == 16 else r0_32
-                if f.shape[2:] != (gh, gw):
-                    f = F.interpolate(f, size=(gh, gw), mode="bilinear", align_corners=False)
-                out.append((7 + k, M2F_SCALES[k], r0, f.flatten(2).transpose(1, 2).float() @ m2f_q.T))
-            return out
+                fk = F.interpolate(f, size=(gh, gw), mode="bilinear", align_corners=False) if f.shape[2:] != (gh, gw) else f
+                t256 = fk.flatten(2).transpose(1, 2).float()
+                r0s.append(r0)
+                t256s.append(t256)
+                r1s.append(t256 @ m2f_q.T)
+            out_a = {"r0s": r0s, "r1s": r1s, "t256s": t256s, "lbl": lbl512}
+            if args.w_m2f_decoder_kd > 0.0 or args.w_m2f_gt_ce > 0.0:
+                tm_t = m2f.model.transformer_module(multi_scale_features=raw_maps[:3], mask_features=raw_maps[3])
+                t_cls = m2f.class_predictor(tm_t.last_hidden_state).float()
+                t_msk = tm_t.masks_queries_logits[-1].float()
+                t_cls_p = t_cls.softmax(dim=-1)
+                t_fg_w = (1.0 - t_cls_p[..., -1]).clamp(0.1, 1.0)
+                t_sem = torch.einsum("bqc,bqhw->bchw", t_cls_p[..., :-1], t_msk.sigmoid())
+                t_sem_prob = t_sem / t_sem.sum(dim=1, keepdim=True).clamp_min(1e-6)
+                out_a.update({"t_cls": t_cls, "t_msk_sig": t_msk.sigmoid(), "t_fg_w": t_fg_w, "t_sem_prob": t_sem_prob})
+            return out_a
 
     with torch.no_grad():
         s0, s1, cnt = torch.zeros(11, device=device), torch.zeros(11, device=device), torch.zeros(11, device=device)
@@ -383,11 +482,16 @@ def main() -> None:
                 b = (b[0].to(device), b[1]) if isinstance(b, (list, tuple)) else b.to(device)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     ex = extract_family(fam, b, rep * 5)
-                    if fam == 2:
+                    if fam == 1:
+                        s0[1] += ex["r0"].std(); s1[1] += ex["r1"].std(); cnt[1] += 1.0
+                    elif fam == 2:
                         s0[2] += ex["r0"].std(); s1[2] += ex["r1_proj"].std(); cnt[2] += 1.0
                     elif fam == 3:
                         for k in range(4):
                             s0[3+k] += ex["hs4"][k].float().std(); s1[3+k] += ex["t_fms"][k].float().std(); cnt[3+k] += 1.0
+                    elif fam == 4:
+                        for k in range(4):
+                            s0[7+k] += ex["r0s"][k].std(); s1[7+k] += ex["r1s"][k].std(); cnt[7+k] += 1.0
                     else:
                         for slot, _, r0_t, r1_t in ex:
                             s0[slot] += r0_t.std(); s1[slot] += r1_t.std(); cnt[slot] += 1.0
@@ -457,11 +561,42 @@ def main() -> None:
 
     if args.resume_ckpt:
         rck_s = torch.load(args.resume_ckpt, map_location="cpu", weights_only=False)
-        r0_stds = list(rck_s["r0_stds"])
-        r1_stds = list(rck_s["r1_stds"])
-        if rank == 0:
-            print(f"[V4-PURE RESUME] Reusing exact r0_stds & r1_stds from {args.resume_ckpt}", flush=True)
-    FAM_CYCLE = [0, 1, 2, 3, 4, 2, 3, 2, 3, 2] if args.hf_cycle else [0, 1, 2, 3, 4, 2, 3, 2, 3, 4]
+        r0_stds_old = list(rck_s["r0_stds"])
+        r1_stds_old = list(rck_s["r1_stds"])
+        if resumed_detr_size != detr_sz:
+            new_r0_2, new_r1_2 = r0_stds[2], r1_stds[2]
+            r0_stds = r0_stds_old
+            r1_stds = r1_stds_old
+            r0_stds[2] = new_r0_2
+            r1_stds[2] = new_r1_2
+            if rank == 0:
+                print(f"[V4-PURE RESUME] Reused 10 slots from ckpt & updated DETR slot-2 stds for {detr_sz}px: r0={new_r0_2:.4f}, r1={new_r1_2:.4f}", flush=True)
+        else:
+            r0_stds = r0_stds_old
+            r1_stds = r1_stds_old
+            if rank == 0:
+                print(f"[V4-PURE RESUME] Reusing exact r0_stds & r1_stds from {args.resume_ckpt}", flush=True)
+    if args.balanced_all5_cycle:
+        FAM_CYCLE = [0, 1, 2, 3, 4, 1, 4, 2, 3, 4]  # 10% DeiT, 20% CLIP, 20% DETR, 20% Depth, 30% ADE20K
+    elif args.hf_cycle:
+        FAM_CYCLE = [0, 1, 2, 3, 4, 2, 3, 2, 3, 2]
+    else:
+        FAM_CYCLE = [0, 1, 2, 3, 4, 2, 3, 2, 3, 4]
+
+    def _all_gather_with_local_grad(x: torch.Tensor) -> torch.Tensor:
+        if world_size <= 1:
+            return x
+        gathered = [torch.empty_like(x) for _ in range(world_size)]
+        dist.all_gather(gathered, x.detach())
+        gathered[rank] = x
+        return torch.cat(gathered, dim=0)
+
+    def _all_gather_nograd(x: torch.Tensor) -> torch.Tensor:
+        if world_size <= 1:
+            return x
+        gathered = [torch.empty_like(x) for _ in range(world_size)]
+        dist.all_gather(gathered, x.detach())
+        return torch.cat(gathered, dim=0)
     fam_loss_acc, fam_cnt_acc = [0.0]*5, [0]*5
     history, best_composite = [], -1.0
     t0_all, t_log = time.time(), time.time()
@@ -481,43 +616,143 @@ def main() -> None:
         if fam == 2:
             bsz = ex["r1_proj"].shape[0]
             r0_n = ex["r0"] * (r1_stds[2] / max(r0_stds[2], 1e-6))
-            t = torch.sigmoid(torch.randn(bsz, device=device)).clamp(0.0, 0.999)
-            tv = t.view(bsz, 1, 1)
-            rk = (1.0 - tv) * r0_n + tv * ex["r1_proj"] + args.bridge_sigma * 2.0 * torch.sqrt((tv * (1.0 - tv)).clamp_min(0.0)) * torch.randn_like(ex["r1_proj"]) * r1_stds[2]
+            if args.detr_clean_ot_cfm or args.all_clean_ot_cfm:
+                t = torch.rand(bsz, device=device) * 0.999
+                tv = t.view(bsz, 1, 1)
+                rk = (1.0 - tv) * r0_n + tv * ex["r1_proj"]
+            else:
+                t = torch.sigmoid(torch.randn(bsz, device=device)).clamp(0.0, 0.999)
+                tv = t.view(bsz, 1, 1)
+                rk = (1.0 - tv) * r0_n + tv * ex["r1_proj"] + args.bridge_sigma * 2.0 * torch.sqrt((tv * (1.0 - tv)).clamp_min(0.0)) * torch.randn_like(ex["r1_proj"]) * r1_stds[2]
+            v_tgt = ex["r1_proj"] - r0_n
             tids = torch.full((bsz,), 2, dtype=torch.long, device=device)
             sids = torch.full((bsz,), 1, dtype=torch.long, device=device)
             f_pos = detr_fixed_pos.expand(bsz, -1, -1).to(torch.bfloat16)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                v_pred = ddp_b(rk=rk, t=t, tids=tids, sids=sids, grid_hw=(25, 25), mode="detr_vel", detr_hs4=ex["hs4"]).float()
+                v_pred = ddp_b(rk=rk, t=t, tids=tids, sids=sids, grid_hw=(detr_hw, detr_hw), mode="detr_vel", detr_hs4=ex["hs4"]).float()
                 rh1 = rk + (1.0 - tv) * v_pred
                 v_norm = max(r1_stds[2]**2, 1e-4)
                 p256 = rh1 @ detr_q; g256 = ex["enc3"]
                 loss = F.mse_loss(p256, g256) / max(v_norm * 3.0, 1e-4) + 0.1 * (F.mse_loss(rh1, ex["r1_proj"]) / v_norm) + 0.5 * (1.0 - F.cosine_similarity(p256, g256, dim=-1)).mean()
+                if args.w_detr_vel > 0.0:
+                    loss = loss + args.w_detr_vel * (F.mse_loss(v_pred, v_tgt) / v_norm)
                 if args.w_freq > 0.0:
-                    pm = HGL.tokens_to_map(p256, 25, 25); gm = HGL.tokens_to_map(g256, 25, 25)
+                    pm = HGL.tokens_to_map(p256, detr_hw, detr_hw); gm = HGL.tokens_to_map(g256, detr_hw, detr_hw)
                     loss = loss + args.w_freq * (HGL.spatial_grad_loss(pm, gm) + HGL.fft_highfreq_loss(pm, gm, r_cut=0.45) + 0.5 * HGL.variance_preserve_loss(p256, g256))
-                if args.w_manifold > 0.0:
+                if args.w_manifold > 0.0 or args.w_detr_decoder_kd > 0.0:
                     hp = p256.to(torch.bfloat16)
                     for li in range(3, 6):
                         hp = detr.model.encoder.layers[li](hp, attention_mask=None, object_queries=f_pos)[0]
-                    hp = hp.float()
-                    e6_v = ex["enc6"].var().clamp_min(1e-4)
-                    loss = loss + args.w_manifold * (F.mse_loss(hp, ex["enc6"]) / e6_v + 0.5 * (1.0 - F.cosine_similarity(hp, ex["enc6"], dim=-1)).mean())
+                    if args.w_manifold > 0.0:
+                        hp_f = hp.float()
+                        e6_v = ex["enc6"].var().clamp_min(1e-4)
+                        loss = loss + args.w_manifold * (F.mse_loss(hp_f, ex["enc6"]) / e6_v + 0.5 * (1.0 - F.cosine_similarity(hp_f, ex["enc6"], dim=-1)).mean())
+                    if args.w_detr_decoder_kd > 0.0:
+                        f_msk = detr_fixed_mask.expand(bsz, -1)
+                        q_pos = detr.model.query_position_embeddings.weight.unsqueeze(0).expand(bsz, -1, -1).to(hp.dtype)
+                        dp_h = detr.model.decoder(
+                            inputs_embeds=torch.zeros_like(q_pos),
+                            encoder_hidden_states=hp,
+                            encoder_attention_mask=f_msk,
+                            object_queries=f_pos,
+                            query_position_embeddings=q_pos,
+                        ).last_hidden_state
+                        dp_f = dp_h.float()
+                        log_p = detr.class_labels_classifier(dp_h).float()
+                        box_p = detr.bbox_predictor(dp_h).sigmoid().float()
+                        dec_v = ex["dec_tgt"].var().clamp_min(1e-4)
+                        loss_dec_h = F.mse_loss(dp_f, ex["dec_tgt"]) / dec_v + 0.5 * (1.0 - F.cosine_similarity(dp_f, ex["dec_tgt"], dim=-1)).mean()
+                        kl_q = F.kl_div(
+                            F.log_softmax(log_p / 2.0, dim=-1),
+                            F.softmax(ex["log_tgt"] / 2.0, dim=-1),
+                            reduction="none",
+                        ).sum(dim=-1) * 4.0
+                        fg_w = ex["fg_w"]
+                        w_sum = fg_w.sum().clamp_min(1e-4)
+                        loss_kl = (kl_q * fg_w).sum() / w_sum
+                        loss_box = ((box_p - ex["box_tgt"]).abs().sum(dim=-1) * fg_w).sum() / w_sum
+                        loss = loss + args.w_detr_decoder_kd * (0.5 * loss_dec_h + 0.35 * loss_kl + 1.5 * loss_box)
+            loss.backward()
+            step_loss = float(loss.item())
+
+        elif fam == 1:
+            r0, r1 = ex["r0"], ex["r1"]
+            bsz = r0.shape[0]
+            r0_n = r0 * (r1_stds[1] / max(r0_stds[1], 1e-6))
+            if args.all_clean_ot_cfm:
+                t = torch.rand(bsz, device=device) * 0.999
+                tv = t.view(bsz, 1, 1)
+                rk = (1.0 - tv) * r0_n + tv * r1
+            else:
+                t = torch.sigmoid(torch.randn(bsz, device=device)).clamp(0.0, 0.999)
+                tv = t.view(bsz, 1, 1)
+                rk = (1.0 - tv) * r0_n + tv * r1 + 0.12 * 2.0 * torch.sqrt((tv * (1.0 - tv)).clamp_min(0.0)) * torch.randn_like(r1) * r1_stds[1]
+            v_tgt = r1 - r0_n
+            tids = torch.full((bsz,), 1, dtype=torch.long, device=device)
+            sids = torch.full((bsz,), 0, dtype=torch.long, device=device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                v_pred = ddp_b(rk=rk, t=t, tids=tids, sids=sids, grid_hw=None, mode="std").float()
+                rh1 = rk + (1.0 - tv) * v_pred
+                v_norm = max(r1_stds[1]**2, 1e-4)
+                p_hat_raw = clip_m.visual_projection(clip_m.vision_model.post_layernorm(rh1[:, 0].to(torch.bfloat16))).float()
+                p_hat = F.normalize(p_hat_raw, dim=-1)
+                p_gt = ex["p_gt"]
+                if args.clip_karpathy_kd or args.all_clean_ot_cfm:
+                    loss = (
+                        0.15 * (F.mse_loss(rh1[:, 1:], r1[:, 1:]) / v_norm)
+                        + 4.0 * (F.mse_loss(rh1[:, 0], r1[:, 0]) / v_norm)
+                        + 0.5 * (F.mse_loss(v_pred[:, 0], v_tgt[:, 0]) / v_norm)
+                        + 0.10 * (F.mse_loss(v_pred[:, 1:], v_tgt[:, 1:]) / v_norm)
+                        + 3.0 * (1.0 - (p_hat * p_gt).sum(dim=-1)).mean()
+                    )
+                else:
+                    loss = (
+                        F.mse_loss(rh1, r1) / v_norm
+                        + args.cos_weight * (1.0 - F.cosine_similarity(rh1, r1, dim=-1)).mean()
+                        + 5.0 * (F.mse_loss(rh1[:, 0], r1[:, 0]) / v_norm)
+                        + 2.0 * (1.0 - (p_hat * p_gt).sum(dim=-1)).mean()
+                    )
+                if ex["txt_e"] is not None and (args.w_clip_kd > 0.0 or args.w_clip_infonce > 0.0):
+                    p_all = _all_gather_with_local_grad(p_hat)
+                    pgt_all = _all_gather_nograd(p_gt)
+                    txt_all = _all_gather_nograd(ex["txt_e"])
+                    n_all = p_all.shape[0]
+                    if args.w_clip_kd > 0.0:
+                        tau_kl = 25.0
+                        ls_i2t = tau_kl * (p_all @ txt_all.T)
+                        lt_i2t = tau_kl * (pgt_all @ txt_all.T)
+                        kl_i2t = F.kl_div(F.log_softmax(ls_i2t, dim=-1), F.softmax(lt_i2t, dim=-1), reduction="batchmean")
+                        kl_t2i = F.kl_div(F.log_softmax(ls_i2t.T, dim=-1), F.softmax(lt_i2t.T, dim=-1), reduction="batchmean")
+                        loss = loss + args.w_clip_kd * 0.5 * (kl_i2t + kl_t2i) * float(world_size)
+                    if args.w_clip_infonce > 0.0:
+                        tau_nce = float(clip_m.logit_scale.exp().detach().clamp(max=50.0).item())
+                        ls_nce = tau_nce * (p_all @ txt_all.T)
+                        targets = torch.arange(n_all, device=device)
+                        ce_i2t = F.cross_entropy(ls_nce, targets)
+                        ce_t2i = F.cross_entropy(ls_nce.T, targets)
+                        loss = loss + args.w_clip_infonce * 0.5 * (ce_i2t + ce_t2i) * float(world_size)
             loss.backward()
             step_loss = float(loss.item())
 
         elif fam == 3:
             bsz = ex["hs4"][0].shape[0]
             ph, pw = ex["hw"]
-            t = torch.sigmoid(torch.randn(bsz, device=device)).clamp(0.0, 0.999)
+            if args.all_clean_ot_cfm:
+                t = torch.rand(bsz, device=device) * 0.999
+            else:
+                t = torch.sigmoid(torch.randn(bsz, device=device)).clamp(0.0, 0.999)
             tv = t.view(bsz, 1, 1)
-            rks = []
+            rks, v_tgts = [], []
             for k in range(4):
                 slot = 3 + k
                 r0_n = ex["hs4"][k].float() * (r1_stds[slot] / max(r0_stds[slot], 1e-6))
                 r1 = ex["t_fms"][k].float()
-                rk_k = (1.0 - tv) * r0_n + tv * r1 + args.bridge_sigma * 2.0 * torch.sqrt((tv * (1.0 - tv)).clamp_min(0.0)) * torch.randn_like(r1) * r1_stds[slot]
+                if args.all_clean_ot_cfm:
+                    rk_k = (1.0 - tv) * r0_n + tv * r1
+                else:
+                    rk_k = (1.0 - tv) * r0_n + tv * r1 + args.bridge_sigma * 2.0 * torch.sqrt((tv * (1.0 - tv)).clamp_min(0.0)) * torch.randn_like(r1) * r1_stds[slot]
                 rks.append(rk_k)
+                v_tgts.append(r1 - r0_n)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 vs = ddp_b(t=t, grid_hw=(ph, pw), mode="depth_vel4", depth_hs4=ex["hs4"], depth_rks=rks, depth_sc_id=ex["sc_id"])
                 loss = t.new_tensor(0.0)
@@ -528,6 +763,8 @@ def main() -> None:
                     pred_bf16.append(rh1.to(torch.bfloat16))
                     v = max(r1_stds[3+k]**2, 1e-4)
                     lk = F.mse_loss(rh1, r1) / v + 0.5 * (1.0 - F.cosine_similarity(rh1, r1, dim=-1)).mean()
+                    if args.all_clean_ot_cfm:
+                        lk = lk + 0.5 * (F.mse_loss(vs[k].float(), v_tgts[k]) / v)
                     if args.w_freq > 0.0:
                         pm = HGL.tokens_to_map(rh1[:, 1:, :], ph, pw); gm = HGL.tokens_to_map(r1[:, 1:, :], ph, pw)
                         lk = lk + args.w_freq * (HGL.spatial_grad_loss(pm, gm) + HGL.fft_highfreq_loss(pm, gm, r_cut=0.45) + 0.5 * HGL.variance_preserve_loss(rh1[:, 1:, :], r1[:, 1:, :]))
@@ -538,34 +775,103 @@ def main() -> None:
             loss.backward()
             step_loss = float(loss.item())
 
+        elif fam == 4:
+            bsz = ex["r0s"][0].shape[0]
+            if args.all_clean_ot_cfm:
+                t = torch.rand(bsz, device=device) * 0.999
+            else:
+                t = torch.sigmoid(torch.randn(bsz, device=device)).clamp(0.0, 0.999)
+            tv = t.view(bsz, 1, 1)
+            ade_rks, ade_vtgts = [], []
+            for k in range(4):
+                slot = 7 + k
+                r0_n = ex["r0s"][k] * (r1_stds[slot] / max(r0_stds[slot], 1e-6))
+                r1 = ex["r1s"][k]
+                if args.all_clean_ot_cfm:
+                    rk_k = (1.0 - tv) * r0_n + tv * r1
+                else:
+                    rk_k = (1.0 - tv) * r0_n + tv * r1 + args.bridge_sigma * 2.0 * torch.sqrt((tv * (1.0 - tv)).clamp_min(0.0)) * torch.randn_like(r1) * r1_stds[slot]
+                ade_rks.append(rk_k)
+                ade_vtgts.append(r1 - r0_n)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                vs = ddp_b(t=t, mode="ade_vel4", ade_rks=ade_rks, ade_sc_ids=M2F_SCALES)
+                loss = t.new_tensor(0.0)
+                pred_maps = []
+                for k in range(4):
+                    slot = 7 + k
+                    gh, gw = M2F_GRIDS[k]
+                    th, tw = H.M2F_TARGETS[k]
+                    v_pred = vs[k].float()
+                    rh1 = ade_rks[k] + (1.0 - tv) * v_pred
+                    r1 = ex["r1s"][k]
+                    v_norm = max(r1_stds[slot]**2, 1e-4)
+                    p256 = rh1 @ m2f_q
+                    t256 = ex["t256s"][k]
+                    lk = (
+                        F.mse_loss(p256, t256) / max(v_norm * 3.0, 1e-4)
+                        + 0.1 * (F.mse_loss(rh1, r1) / v_norm)
+                        + 0.5 * (1.0 - F.cosine_similarity(p256, t256, dim=-1)).mean()
+                    )
+                    if args.all_clean_ot_cfm:
+                        lk = lk + 0.5 * (F.mse_loss(v_pred @ m2f_q, ade_vtgts[k] @ m2f_q) / max(v_norm * 3.0, 1e-4))
+                    if args.w_freq > 0.0:
+                        pm = HGL.tokens_to_map(p256, gh, gw); gm = HGL.tokens_to_map(t256, gh, gw)
+                        lk = lk + args.w_freq * (HGL.spatial_grad_loss(pm, gm) + HGL.fft_highfreq_loss(pm, gm, r_cut=0.45) + 0.5 * HGL.variance_preserve_loss(p256, t256))
+                    loss = loss + 0.25 * lk
+                    fmap = p256.transpose(1, 2).reshape(bsz, 256, gh, gw).to(torch.bfloat16)
+                    if (gh, gw) != (th, tw):
+                        fmap = F.interpolate(fmap, size=(th, tw), mode="bilinear", align_corners=False)
+                    pred_maps.append(fmap)
+                if args.w_m2f_decoder_kd > 0.0 or args.w_m2f_gt_ce > 0.0:
+                    tm_p = m2f.model.transformer_module(multi_scale_features=pred_maps[:3], mask_features=pred_maps[3])
+                    p_cls = m2f.class_predictor(tm_p.last_hidden_state).float()
+                    p_msk = tm_p.masks_queries_logits[-1].float()
+                    p_cls_p = p_cls.softmax(dim=-1)
+                    p_msk_sig = p_msk.sigmoid()
+                    p_sem = torch.einsum("bqc,bqhw->bchw", p_cls_p[..., :-1], p_msk_sig)
+                    p_sem_prob = p_sem / p_sem.sum(dim=1, keepdim=True).clamp_min(1e-6)
+                    if args.w_m2f_decoder_kd > 0.0:
+                        fg_w = ex["t_fg_w"]
+                        w_sum = fg_w.sum().clamp_min(1e-4)
+                        kl_q = F.kl_div(F.log_softmax(p_cls, dim=-1), ex["t_cls"].softmax(dim=-1), reduction="none").sum(dim=-1)
+                        loss_q_cls = (kl_q * fg_w).sum() / w_sum
+                        msk_err = (F.mse_loss(p_msk_sig, ex["t_msk_sig"], reduction="none") + 0.5 * (p_msk_sig - ex["t_msk_sig"]).abs()).mean(dim=(-1, -2))
+                        loss_q_msk = (msk_err * fg_w).sum() / w_sum
+                        t_sp = ex["t_sem_prob"]
+                        loss_sem_kl = (t_sp * (t_sp.clamp_min(1e-6).log() - p_sem_prob.clamp_min(1e-6).log())).sum(dim=1).mean()
+                        loss = loss + args.w_m2f_decoder_kd * (0.4 * loss_q_cls + 2.0 * loss_q_msk + 1.0 * loss_sem_kl)
+                    if args.w_m2f_gt_ce > 0.0:
+                        lbl128 = F.interpolate(ex["lbl"].unsqueeze(1).float().to(device), size=p_sem_prob.shape[-2:], mode="nearest").squeeze(1).long()
+                        loss = loss + args.w_m2f_gt_ce * F.nll_loss(p_sem_prob.clamp_min(1e-6).log(), lbl128, ignore_index=255)
+            loss.backward()
+            step_loss = float(loss.item())
+
         else:
             n_sub = len(ex)
             for slot, sc_id, r0, r1 in ex:
                 bsz = r0.shape[0]
                 r0_n = r0 * (r1_stds[slot] / max(r0_stds[slot], 1e-6))
-                t = torch.sigmoid(torch.randn(bsz, device=device)).clamp(0.0, 0.999)
-                tv = t.view(bsz, 1, 1)
-                slot_sig = 0.12 if slot in (0, 1) else args.bridge_sigma
-                rk = (1.0 - tv) * r0_n + tv * r1 + slot_sig * 2.0 * torch.sqrt((tv * (1.0 - tv)).clamp_min(0.0)) * torch.randn_like(r1) * r1_stds[slot]
+                if args.all_clean_ot_cfm:
+                    t = torch.rand(bsz, device=device) * 0.999
+                    tv = t.view(bsz, 1, 1)
+                    rk = (1.0 - tv) * r0_n + tv * r1
+                else:
+                    t = torch.sigmoid(torch.randn(bsz, device=device)).clamp(0.0, 0.999)
+                    tv = t.view(bsz, 1, 1)
+                    slot_sig = 0.12 if slot in (0, 1) else args.bridge_sigma
+                    rk = (1.0 - tv) * r0_n + tv * r1 + slot_sig * 2.0 * torch.sqrt((tv * (1.0 - tv)).clamp_min(0.0)) * torch.randn_like(r1) * r1_stds[slot]
+                v_tgt = r1 - r0_n
                 tids = torch.full((bsz,), slot, dtype=torch.long, device=device)
                 sids = torch.full((bsz,), sc_id, dtype=torch.long, device=device)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     v_pred = ddp_b(rk=rk, t=t, tids=tids, sids=sids, grid_hw=None, mode="std").float()
                     rh1 = rk + (1.0 - tv) * v_pred
                     v_norm = max(r1_stds[slot]**2, 1e-4)
-                    if slot >= 7:
-                        p256 = rh1 @ m2f_q; t256 = r1 @ m2f_q
-                        loss = F.mse_loss(p256, t256) / max(v_norm * 3.0, 1e-4) + 0.1 * (F.mse_loss(rh1, r1) / v_norm) + 0.5 * (1.0 - F.cosine_similarity(p256, t256, dim=-1)).mean()
-                    else:
-                        loss = F.mse_loss(rh1, r1) / v_norm + args.cos_weight * (1.0 - F.cosine_similarity(rh1, r1, dim=-1)).mean()
-                        if slot == 0:
-                            loss = loss + 3.0 * (F.mse_loss(rh1[:, 0], r1[:, 0]) / v_norm)
-                        elif slot == 1:
-                            loss = loss + 5.0 * (F.mse_loss(rh1[:, 0], r1[:, 0]) / v_norm)
-                            p_hat = clip_m.visual_projection(clip_m.vision_model.post_layernorm(rh1[:, 0].to(torch.bfloat16))).float()
-                            with torch.no_grad():
-                                p_gt = clip_m.visual_projection(clip_m.vision_model.post_layernorm(r1[:, 0].to(torch.bfloat16))).float()
-                            loss = loss + 2.0 * (1.0 - F.cosine_similarity(p_hat, p_gt, dim=-1)).mean()
+                    loss = F.mse_loss(rh1, r1) / v_norm + args.cos_weight * (1.0 - F.cosine_similarity(rh1, r1, dim=-1)).mean()
+                    if args.all_clean_ot_cfm:
+                        loss = loss + 0.5 * (F.mse_loss(v_pred, v_tgt) / v_norm)
+                    if slot == 0:
+                        loss = loss + 3.0 * (F.mse_loss(rh1[:, 0], r1[:, 0]) / v_norm)
                 (loss / n_sub).backward()
                 step_loss += float(loss.item()) / n_sub
 
@@ -590,13 +896,13 @@ def main() -> None:
                 if args.val_selection_only:
                     # Strictly isolated, constant-size validation selection (zero Karpathy test overlap, zero NYUv2-654 / KITTI-697 test GT)
                     ev_clip = eval_coco_retrieval(anchor, clip_m, tokenizer, ema_bridge.dit, r0_stds[1], r1_stds[1], coco_sel_rows, karpathy_map, device, task_id=1, scale_id=0)
-                    ev_detr = eval_v4_detr_enc3(dinov2_raw, detr, ema_bridge, detr_q, r0_stds[2], r1_stds[2], coco_sub_gt, coco_sel_rows, device)
+                    ev_detr = eval_v4_detr_enc3(dinov2_raw, detr, ema_bridge, detr_q, r0_stds[2], r1_stds[2], coco_sub_gt, coco_sel_rows, device, detr_size=detr_sz, dino_size=detr_dino_sz)
                     ev_nyu = eval_v4_depth(dinov2_raw, depth_m, ema_bridge, r0_stds, r1_stds, nyu_sel_val, (392, 518), 2, device, "nyuv2")
                     ev_kit = {"step1": {"abs_rel": None, "delta1": None}, "step2": {"abs_rel": None, "delta1": None}, "step10": {"abs_rel": None, "delta1": None}, "skipped_val_selection_only": True}
                     ev_ade = H.eval_universal_ade20k(anchor, m2f, ema_bridge.dit, m2f_q, r0_stds, r1_stds, ade_val_ldr, device, max_batches=32)
                 else:
                     ev_clip = eval_coco_retrieval(anchor, clip_m, tokenizer, ema_bridge.dit, r0_stds[1], r1_stds[1], coco_rows, karpathy_map, device, task_id=1, scale_id=0)
-                    ev_detr = eval_v4_detr_enc3(dinov2_raw, detr, ema_bridge, detr_q, r0_stds[2], r1_stds[2], coco_gt if is_last else coco_sub_gt, coco_rows if is_last else coco_sel_rows, device)
+                    ev_detr = eval_v4_detr_enc3(dinov2_raw, detr, ema_bridge, detr_q, r0_stds[2], r1_stds[2], coco_gt if is_last else coco_sub_gt, coco_rows if is_last else coco_sel_rows, device, detr_size=detr_sz, dino_size=detr_dino_sz)
                     ev_nyu = eval_v4_depth(dinov2_raw, depth_m, ema_bridge, r0_stds, r1_stds, nyu_val if is_last else nyu_sel_val, (392, 518), 2, device, "nyuv2")
                     ev_kit = eval_v4_depth(dinov2_raw, depth_m, ema_bridge, r0_stds, r1_stds, kitti_val if is_last else kitti_val[:120], (280, 840), 3, device, "kitti")
                     ev_ade = H.eval_universal_ade20k(anchor, m2f, ema_bridge.dit, m2f_q, r0_stds, r1_stds, ade_val_ldr, device, max_batches=0 if is_last else 32)
@@ -611,7 +917,14 @@ def main() -> None:
                 ckpt = {
                     "step": step, "git_commit": get_git_commit(), "r0_stds": r0_stds, "r1_stds": r1_stds,
                     "detr_q": detr_q.detach().cpu(), "m2f_q": m2f_q.detach().cpu(),
-                    "config": {"version": "v4_pure_d9_g4_no_shortcut", "detr_start_layer": 3, "detr_img_size": 800, "detr_dino_size": 700,
+                    "config": {"version": "v4_pure_d9_g4_no_shortcut", "detr_start_layer": 3, "detr_img_size": detr_sz, "detr_dino_size": detr_dino_sz,
+                               "use_multiscale_unshuffle": bool(args.use_multiscale_unshuffle),
+                               "detr_clean_ot_cfm": bool(args.detr_clean_ot_cfm), "w_detr_vel": float(args.w_detr_vel),
+                               "w_detr_decoder_kd": float(args.w_detr_decoder_kd),
+                               "all_clean_ot_cfm": bool(args.all_clean_ot_cfm), "balanced_all5_cycle": bool(args.balanced_all5_cycle),
+                               "clip_karpathy_kd": bool(args.clip_karpathy_kd), "w_clip_kd": float(args.w_clip_kd),
+                               "w_clip_infonce": float(args.w_clip_infonce), "w_m2f_decoder_kd": float(args.w_m2f_decoder_kd),
+                               "w_m2f_gt_ce": float(args.w_m2f_gt_ce),
                                "exclude_karpathy_test": bool(args.exclude_karpathy_test), "excluded_karpathy_test_ids_count": len(excluded_ktest_ids),
                                "val_selection_only": bool(args.val_selection_only)},
                     "eval": ev_bundle, "bridge_v4_state_dict": ema_bridge.state_dict(),

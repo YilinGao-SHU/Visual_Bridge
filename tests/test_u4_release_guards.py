@@ -180,3 +180,23 @@ def test_readme_documents_all_7_u4_checkpoints():
         assert fn in readme, f"Missing checkpoint {fn} in README.md"
     for forbidden in ("releases/tag/", "releases/download/"):
         assert forbidden not in readme, f"Unexpected release link ({forbidden}) in README.md"
+
+
+def test_karpathy_train_captions_refuses_test_overlap(tmp_path: Path):
+    """Negative test: load_karpathy_train_captions must refuse any overlap with excluded test IDs."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from _u4_helpers import load_karpathy_train_captions
+
+    pq.write_table(
+        pa.table({
+            "cocoid": [101, 102, 201],
+            "split": ["train", "restval", "test"],
+            "sentences": [["a cat"], ["a dog"], ["a test bird"]],
+        }),
+        tmp_path / "coco.parquet",
+    )
+    caps = load_karpathy_train_captions(str(tmp_path), allowed_splits=("train", "restval"), exclude_ids={201})
+    assert set(caps.keys()) == {101, 102}
+    with pytest.raises(RuntimeError, match="hygiene violation"):
+        load_karpathy_train_captions(str(tmp_path), allowed_splits=("train", "restval"), exclude_ids={101})

@@ -98,7 +98,7 @@ def main() -> None:
         raise ValueError(
             f"Native V4 checkpoint required (expected 'bridge_v4_state_dict'), got keys: {sorted(ck.keys())}."
         )
-    bridge = V4P.UniversalBridgeV4(detr_dino_hw=50, detr_hw=25).to(device)
+    bridge = V4P.UniversalBridgeV4(detr_dino_hw=50, detr_hw=25, use_multiscale_unshuffle=bool(ck.get('config', {}).get('use_multiscale_unshuffle', False))).to(device)
     bridge.load_state_dict(ck["bridge_v4_state_dict"], strict=True)
     bridge.eval()
     for prm in bridge.parameters():

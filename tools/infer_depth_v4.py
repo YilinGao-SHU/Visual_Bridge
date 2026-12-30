@@ -70,7 +70,7 @@ def main() -> None:
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     if "bridge_v4_state_dict" not in ck:
         raise ValueError(f"Expected native U4 checkpoint with 'bridge_v4_state_dict', got keys: {sorted(ck.keys())}")
-    bridge = V4P.UniversalBridgeV4(detr_dino_hw=50, detr_hw=25).to(device)
+    bridge = V4P.UniversalBridgeV4(detr_dino_hw=50, detr_hw=25, use_multiscale_unshuffle=bool(ck.get('config', {}).get('use_multiscale_unshuffle', False))).to(device)
     bridge.load_state_dict(ck["bridge_v4_state_dict"], strict=True)
     bridge.eval()
     r0_stds, r1_stds = ck["r0_stds"][3:7], ck["r1_stds"][3:7]

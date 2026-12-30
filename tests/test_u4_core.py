@@ -89,3 +89,27 @@ def test_relative_depth_metrics_affine_invariance():
     m = compute_depth_metrics_single(aligned, gt, valid)
     assert m["abs_rel"] < 1e-4
     assert m["delta1"] > 0.999
+
+
+def test_universal_bridge_v4_multiscale_unshuffle_zero_init_and_shapes():
+    """Verify MultiScaleDownsample2x exact parameter count, output shape, and zero-init residual."""
+    m = UniversalBridgeV4(use_multiscale_unshuffle=True).eval()
+    n_params = sum(p.numel() for p in m.parameters())
+    assert n_params == 137330368, f"Expected 137,330,368 params, got {n_params:,}"
+    hs4 = tuple(torch.randn(1, 1 + 16 * 16, 768) for _ in range(4))
+    with torch.no_grad():
+        res = m.ms_down2x(hs4, src_hw=16)
+        assert res.shape == (1, 8 * 8, 768)
+        assert torch.allclose(res, torch.zeros_like(res), atol=1e-6)
+
+
+def test_universal_bridge_v4_ade_vel4_shapes():
+    """Verify mode='ade_vel4' runs all 4 Mask2Former scales inside a single DDP-safe forward call."""
+    m = UniversalBridgeV4().eval()
+    t = torch.tensor([0.5])
+    rks = [torch.randn(1, 256, 768), torch.randn(1, 1024, 768), torch.randn(1, 1024, 768), torch.randn(1, 1024, 768)]
+    with torch.no_grad():
+        vs = m(t=t, mode="ade_vel4", ade_rks=rks, ade_sc_ids=[4, 5, 5, 5])
+    assert len(vs) == 4
+    assert [v.shape for v in vs] == [r.shape for r in rks]
+    assert all(torch.isfinite(v).all() for v in vs)
