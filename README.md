@@ -16,22 +16,6 @@ Official PyTorch implementation of **[Visual Bridge: Universal Visual Perception
 - **Object Detection** (`DETR-ResNet50`)
 - **Monocular Depth Estimation** (`Depth Anything V2`)
 
-## Unified 5-Task Benchmark Results
-
-All five tasks below are evaluated from a **single frozen unified bridge checkpoint** (`checkpoints/u4_bridge_final.pth`, with its bit-exact shared DiT-B export `checkpoints/u4_dit_compat.pth`) trained under strict zero-leakage splits (`--exclude-karpathy-test --val-selection-only`) and verified with independent `--eval-only --head-ckpt` reload (`0.00%` drift across all five tasks):
-
-| Task & Benchmark | Metric | Local Native Teacher | Unified `U4` Stage-4 (Zero-Shot) | Unified `U4` Stage-4 (Head-FT, Default `137.3M`) |
-|---|---|---:|---:|---:|
-| **Classification** (ImageNet-100, 5,000 val) | Top-1 Acc (N=1) | `93.80%` | **`95.88%`** (`+2.08%`) | **`96.02%`** (`+2.22%`) |
-| **Object Detection** (COCO `val2017`, 4,952 val) | mAP (N=1) | `37.65` (800px) / `38.89` (1024px) | **`34.95`** (`-2.70` vs 800px) | **`39.34`** EMA / **`39.41`** raw (`AP50=60.06`, `APs=14.78`, `APl=64.08`) |
-| **Semantic Segmentation** (ADE20K, 2,000 val) | mIoU (N=10) | `46.29%` (`79.72%` pAcc) | **`47.55%`** (`+1.26%`) | **`49.08%`** (`81.93%` pAcc, `+2.79%`) |
-| **Image-Text Retrieval** (COCO Karpathy `test`, 4,952) | T2I / I2T R@1 (N=1) | `33.22 / 52.04` (Frozen CLIP) | **`41.53 / 56.72`** (`+8.31 / +4.68`) | **`43.04 / 58.82`** (`R@5=71.83/84.35`, `R@10=81.90/91.56`) |
-| **Monocular Depth** (NYUv2, 654 test) | AbsRel ↓ / δ₁ ↑ (N=1) | `0.0610 / 95.68%` | `0.0696 / 95.01%` | **`0.0646 / 95.58%`** |
-| **Zero-Shot Depth** (KITTI, 697 test) | AbsRel ↓ / δ₁ ↑ (N=1) | `0.1465 / 89.20%` | `0.1122 / 87.96%` | **`0.1104 / 88.45%`** (`-0.0361` AbsRel) |
-
-> **Additional verified Stage-4 unified variants:**
-> - **Pure teacher-only Mask2Former distillation** (`W_M2F_GT_CE=0.0`, zero ADE20K GT labels during bridge training, `137.3M`): DeiT `95.82% ZS / 96.04% FT`, DETR `35.17 ZS / 39.08 FT (N=1)`, ADE20K `46.27% ZS / 48.22% FT`, CLIP `38.86/53.59 ZS / 40.06/54.60 FT`, Depth NYUv2 `0.0649 / 95.51%`, KITTI `0.1096 / 88.66%`.
-> - **Zero-extra-parameter pure `U4`** (`USE_MULTISCALE_UNSHUFFLE=0`, `133.8M`): DeiT `95.98% ZS / 96.08% FT`, DETR `34.82 ZS / 38.17 FT`, ADE20K `47.72% ZS / 49.04% FT`, CLIP `41.46/56.40 ZS`, Depth NYUv2 `0.0648 / 95.50%`, KITTI `0.1087 / 88.34%`.
 
 ## Installation
 
