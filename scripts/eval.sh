@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Exact --eval-only evaluation of all 5 U4 task heads (Stage 4 clean OT-CFM champion).
+# Exact --eval-only evaluation across all 5 Visual Bridge tasks.
 : "${VB_PRETRAINED_ROOT:?Set VB_PRETRAINED_ROOT to local pretrained weights directory}"
 : "${VB_DATASETS_ROOT:?Set VB_DATASETS_ROOT to local datasets directory}"
 CKPT_DIR="${CKPT_DIR:-checkpoints}"
@@ -66,4 +66,4 @@ python3 tools/run_depth_f3_ft.py \
   --datasets-root "${VB_DATASETS_ROOT}" \
   --out-json "${OUT_DIR}/u4_depth_f3_eval_only.json"
 
-echo "All 5 U4 --eval-only evaluations completed -> ${OUT_DIR}"
+echo "All 5 --eval-only evaluations completed -> ${OUT_DIR}"

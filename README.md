@@ -16,7 +16,6 @@ Official PyTorch implementation of **[Visual Bridge: Universal Visual Perception
 - **Object Detection** (`DETR-ResNet50`)
 - **Monocular Depth Estimation** (`Depth Anything V2`)
 
-
 ## Installation
 
 ```bash
@@ -42,27 +41,18 @@ export VB_OUT_ROOT=./outputs
 
 ### 1. Training
 
-**Bridge Training (Four-Stage, 8 GPUs, 128k Total Steps)**
+**Bridge Training (4-Stage Curriculum, 8 GPUs, 128k Total Steps)**
 
 ```bash
-# Stage 1 (32k steps, lr=3e-4)
-bash scripts/train_u4_stage1.sh
-
-# Stage 2 continuation (32k steps, lr=1.5e-4, --hf-cycle)
-STAGE1_CKPT=outputs/u4_stage1/final.pth bash scripts/train_u4_stage2.sh
-
-# Stage 3 unified continuation (32k steps, lr=1e-4, 1024px DETR + Clean OT-CFM + DETR Decoder KD)
-STAGE2_CKPT=outputs/u4_stage2/final.pth bash scripts/train_u4_stage3_w3.sh
-
-# Stage 4 all-5 unified continuation (32k steps, lr=6e-5, All-Clean OT-CFM + Karpathy CLIP KD/InfoNCE + M2F Decoder KD)
-STAGE3_CKPT=outputs/u4_stage3_w3/final.pth bash scripts/train_u4_stage4_all5.sh
+# Run all 4 stages sequentially (or pass STAGE=1|2|3|4 to run a single stage)
+bash scripts/train.sh
 ```
 
-Copy or link the trained Stage 4 bridge checkpoint to `checkpoints/u4_bridge_final.pth`, and export the shared DiT-B subset (`checkpoints/u4_dit_compat.pth`) used by DeiT, CLIP, and ADE20K:
+Copy or link the trained bridge checkpoint to `checkpoints/u4_bridge_final.pth`, and export the shared DiT-B subset (`checkpoints/u4_dit_compat.pth`) used by DeiT, CLIP, and ADE20K:
 
 ```bash
 mkdir -p checkpoints
-cp outputs/u4_stage4_all5/final.pth checkpoints/u4_bridge_final.pth
+cp "${VB_OUT_ROOT}/u4_stage4/final.pth" checkpoints/u4_bridge_final.pth
 
 python3 tools/export_u4_dit_compat.py \
   --src checkpoints/u4_bridge_final.pth \
@@ -112,7 +102,7 @@ torchrun --standalone --nproc_per_node=8 tools/run_depth_f3_ft.py \
 Once your trained bridge and head checkpoints are placed in `checkpoints/` (or a custom `CKPT_DIR`), evaluate all five tasks with `--eval-only`:
 
 ```bash
-bash scripts/eval_u4_all5.sh
+bash scripts/eval.sh
 ```
 
 Or run an individual task directly:
@@ -145,15 +135,7 @@ python3 tools/run_depth_f3_ft.py \
   --eval-only --n-steps 1 --pretrained-root "${VB_PRETRAINED_ROOT}" --datasets-root "${VB_DATASETS_ROOT}"
 ```
 
-### 3. Single-Image Depth Inference
-
-Run standalone relative depth prediction on an RGB image using your trained bridge and depth head (zero teacher vision encoder at inference):
-
-```bash
-bash scripts/infer_depth_v4.sh /path/to/image.jpg "${VB_OUT_ROOT}/infer_depth"
-```
-
-### 4. Tests
+### 3. Tests
 
 ```bash
 PYTHONPATH=src python3 -m pytest -q tests

@@ -1,4 +1,4 @@
-"""Release-gate negative tests & audit guards (VB6-01 through VB6-06)."""
+"""Release-gate negative tests and hygiene guards."""
 from __future__ import annotations
 
 import json
@@ -150,7 +150,7 @@ def test_detr_cli_uses_ft_epochs_not_epochs():
 
 def test_zero_internal_paths_in_tracked_files():
     """Verify zero internal server paths or usernames leak in tracked repo files."""
-    forbidden = ("/data/" + "cloud_disk_3", "klein" + "gao")
+    forbidden = ("/data/" + "cloud_disk", "/ro" + "ot/", "gh" + "p_")
     for p in REPO.rglob("*"):
         if not p.is_file():
             continue
