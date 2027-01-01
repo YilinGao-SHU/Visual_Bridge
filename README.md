@@ -16,6 +16,8 @@ Official PyTorch implementation of **[Visual Bridge: Universal Visual Perception
 - **Object Detection** (`DETR-ResNet50`)
 - **Monocular Depth Estimation** (`Depth Anything V2`)
 
+BTW, thanks to advancements in AI, I will continue to iterate on this intriguing project—hoping that, even in some overlooked corner, it might still shine and prove its worth.
+
 ## Installation
 
 ```bash
